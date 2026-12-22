@@ -422,7 +422,10 @@ public class DorisConfigOptions {
             ConfigOptions.key("source.scan.mode")
                     .stringType()
                     .defaultValue("snapshot")
-                    .withDescription("Doris source scan mode");
+                    .withDescription(
+                            "Doris source scan mode. The initial mode requires Flink checkpointing. "
+                                    + "Incremental reads start only after all snapshot splits finish and "
+                                    + "a checkpoint capturing snapshot completion succeeds.");
     public static final ConfigOption<String> SOURCE_SCAN_TIMESTAMP =
             ConfigOptions.key("source.scan.timestamp")
                     .stringType()

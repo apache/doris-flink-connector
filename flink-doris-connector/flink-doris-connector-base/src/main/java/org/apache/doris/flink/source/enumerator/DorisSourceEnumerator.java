@@ -57,7 +57,6 @@ public class DorisSourceEnumerator
 
     // The first checkpoint that records Snapshot completion and awaits completion notification.
     @Nullable private Long snapshotCompletionCheckpointId;
-    private boolean snapshotCheckpointWaitLogged;
     private boolean streamDiscoveryStarted;
     @Nullable private String lastCompletedWindow;
     private final NavigableMap<Long, String> checkpointOffsets = new TreeMap<>();
@@ -117,15 +116,6 @@ public class DorisSourceEnumerator
             }
         }
         if (splitAssigner.getPhase() != DorisSourceCheckpoint.Phase.STREAM) {
-            if (!snapshotCheckpointWaitLogged
-                    && snapshotCompletionCheckpointId == null
-                    && allSnapshotReadersIdle()) {
-                snapshotCheckpointWaitLogged = true;
-                LOG.warn(
-                        "All Doris initial snapshot readers are idle; waiting for a completed Flink "
-                                + "checkpoint to enter the stream phase. If checkpointing is disabled, "
-                                + "incremental reads will not start.");
-            }
             return;
         }
         // Advance the completed boundary only after all readers finish the window.

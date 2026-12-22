@@ -45,6 +45,16 @@ If you wish to contribute or use a connector from flink 1.13 (and earlier), plea
 
 More information about compilation and usage is available in the [Flink Doris Connector documentation](https://doris.apache.org/docs/dev/ecosystem/flink-doris-connector). The website documentation is maintained outside this repository and requires a separate change to keep its compatibility guidance in sync.
 
+### Initial scan mode
+
+When using `source.scan.mode=initial`, enable Flink checkpointing. After all snapshot splits finish, the connector waits for a successful checkpoint that captures snapshot completion before starting incremental reads. If checkpointing is disabled, incremental reads do not start after the snapshot. Use `source.scan.mode=snapshot` for a bounded snapshot-only read.
+
+For example, enable periodic checkpointing in Flink SQL before starting the job:
+
+```sql
+SET 'execution.checkpointing.interval' = '10s';
+```
+
 ### TLS Configuration
 
 The connector can apply one TLS policy to Doris HTTP, MySQL/JDBC, BE Thrift, and Arrow Flight SQL connections:

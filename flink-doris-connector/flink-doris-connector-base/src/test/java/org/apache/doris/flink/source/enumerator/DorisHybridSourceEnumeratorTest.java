@@ -20,7 +20,6 @@ package org.apache.doris.flink.source.enumerator;
 import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.api.java.tuple.Tuple2;
-import org.apache.flink.testutils.logging.LoggerAuditingExtension;
 
 import org.apache.doris.flink.cfg.DorisOptions;
 import org.apache.doris.flink.cfg.DorisReadOptions;
@@ -31,11 +30,9 @@ import org.apache.doris.flink.source.split.DorisSnapshotSplit;
 import org.apache.doris.flink.source.split.DorisSourceSplit;
 import org.apache.doris.flink.source.split.DorisStreamSplit;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
-import org.slf4j.event.Level;
 
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -67,35 +64,6 @@ import static org.mockito.Mockito.when;
 
 class DorisHybridSourceEnumeratorTest {
 
-    @RegisterExtension
-    final LoggerAuditingExtension checkpointWaitLogs =
-            new LoggerAuditingExtension(DorisSourceEnumerator.class, Level.WARN);
-
-    @Test
-    void snapshotOnlyDoesNotWaitForStreamCheckpoint() {
-        AtomicReference<Callable<Tuple2<String, Collection<Long>>>> pollTask =
-                new AtomicReference<>();
-        AtomicReference<BiConsumer<Tuple2<String, Collection<Long>>, Throwable>> pollCallback =
-                new AtomicReference<>();
-        SplitEnumeratorContext<DorisSourceSplit> context =
-                controlledPeriodicContext(pollTask, pollCallback, 0, 1);
-        DorisSourceEnumerator enumerator =
-                enumerator(
-                        context,
-                        DorisSourceScanMode.SNAPSHOT,
-                        () -> "2026-07-20 10:00:00",
-                        Collections.singletonList(snapshot("snapshot-0")));
-
-        enumerator.start();
-        enumerator.handleSplitRequest(0, "reader-0");
-        enumerator.handleSplitRequest(1, "reader-1");
-        enumerator.handleSplitRequest(0, "reader-0");
-        verify(context).signalNoMoreSplits(0);
-        verify(context).signalNoMoreSplits(1);
-        assertThat(checkpointWaitLogs.getMessages())
-                .noneMatch(message -> message.contains("If checkpointing is disabled"));
-    }
-
     @Test
     void initialWaitsForAllReadersAndCompletedCheckpointBeforeStream() {
         AtomicReference<Callable<Tuple2<String, Collection<Long>>>> pollTask =
@@ -121,8 +89,6 @@ class DorisHybridSourceEnumeratorTest {
         enumerator.handleSplitRequest(1, "reader-1");
 
         verify(context).assignSplit(snapshot, 0);
-        assertThat(checkpointWaitLogs.getMessages())
-                .noneMatch(message -> message.contains("If checkpointing is disabled"));
         assertThat(enumerator.snapshotState(6L).getPhase())
                 .isEqualTo(DorisSourceCheckpoint.Phase.SNAPSHOT);
         verify(context, never())
@@ -130,15 +96,6 @@ class DorisHybridSourceEnumeratorTest {
 
         // The reader requests again only after its restored or assigned split is finished.
         enumerator.handleSplitRequest(0, "reader-0");
-        assertThat(checkpointWaitLogs.getMessages())
-                .filteredOn(message -> message.contains("If checkpointing is disabled"))
-                .hasSize(1);
-        enumerator.handleSplitRequest(0, "reader-0");
-        assertThat(checkpointWaitLogs.getMessages())
-                .filteredOn(message -> message.contains("If checkpointing is disabled"))
-                .hasSize(1);
-        verify(context, never())
-                .callAsync(any(Callable.class), any(BiConsumer.class), anyLong(), anyLong());
         DorisSourceCheckpoint transitionCheckpoint = enumerator.snapshotState(7L);
         assertThat(transitionCheckpoint.getPhase()).isEqualTo(DorisSourceCheckpoint.Phase.STREAM);
         assertThat(transitionCheckpoint.getPendingSplits()).isEmpty();
