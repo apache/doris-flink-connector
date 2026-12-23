@@ -115,6 +115,7 @@ public class DorisBatchStreamLoad implements Serializable {
     private final AtomicLong currentCacheBytes = new AtomicLong(0L);
     private final Lock lock = new ReentrantLock();
     private final Condition block = lock.newCondition();
+    private final ReentrantLock flushLock = new ReentrantLock();
     private final Map<String, ReadWriteLock> bufferMapLock = new ConcurrentHashMap<>();
 
     public DorisBatchStreamLoad(
@@ -213,23 +214,58 @@ public class DorisBatchStreamLoad implements Serializable {
             LOG.info("trigger flush by buffer exceeding the limit, flush: {}", flush);
         }
 
-        if (currentCacheBytes.get() > maxBlockedBytes) {
+        while (currentCacheBytes.get() >= maxBlockedBytes) {
+            // Never hold the loader's signal lock while flushing, and never wait for a flush
+            // that is already enqueueing buffers on a full queue.
+            flushOnCachePressure();
             lock.lock();
             try {
-                while (currentCacheBytes.get() >= maxBlockedBytes) {
-                    checkFlushException();
-                    LOG.info(
-                            "Cache full, waiting for flush, currentBytes: {}, maxBlockedBytes: {}",
-                            currentCacheBytes.get(),
-                            maxBlockedBytes);
-                    block.await(1, TimeUnit.SECONDS);
+                if (currentCacheBytes.get() < maxBlockedBytes) {
+                    break;
                 }
+                checkFlushException();
+                LOG.info(
+                        "Cache full, waiting for flush, currentBytes: {}, maxBlockedBytes: {}",
+                        currentCacheBytes.get(),
+                        maxBlockedBytes);
+                block.await(1, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 this.exception.set(e);
                 throw new RuntimeException(e);
             } finally {
                 lock.unlock();
             }
+        }
+        // A concurrent success may drop the cache below the limit while another load fails.
+        checkFlushException();
+    }
+
+    private void flushOnCachePressure() {
+        if (!flushLock.tryLock()) {
+            // An interval or checkpoint flush holds the lock while enqueueing buffers; keep
+            // waiting for cache space and retry after the next wakeup or timeout.
+            return;
+        }
+        try {
+            // Only bytes still in the map will remain after queued and in-flight loads finish.
+            long bufferedBytes = 0;
+            long largestBytes = 0;
+            String largestKey = null;
+            for (Map.Entry<String, BatchRecordBuffer> entry : bufferMap.entrySet()) {
+                long bytes = entry.getValue().getBufferSizeBytes();
+                bufferedBytes += bytes;
+                if (bytes > largestBytes) {
+                    largestBytes = bytes;
+                    largestKey = entry.getKey();
+                }
+            }
+            // Only the last insert could cross the limit, and the largest buffer covers that
+            // insert.
+            if (bufferedBytes >= maxBlockedBytes && largestKey != null) {
+                flushBuffer(largestKey);
+            }
+        } finally {
+            flushLock.unlock();
         }
     }
 
@@ -245,20 +281,24 @@ public class DorisBatchStreamLoad implements Serializable {
         return doFlush(null, true, false);
     }
 
-    private synchronized boolean doFlush(
-            String bufferKey, boolean waitUtilDone, boolean bufferFull) {
-        checkFlushException();
-        if (waitUtilDone || bufferFull) {
-            boolean flush = flush(bufferKey, waitUtilDone);
-            return flush;
-        } else if (flushQueue.size() < executionOptions.getFlushQueueSize()) {
-            boolean flush = flush(bufferKey, false);
-            return flush;
+    private boolean doFlush(String bufferKey, boolean waitUtilDone, boolean bufferFull) {
+        flushLock.lock();
+        try {
+            checkFlushException();
+            if (waitUtilDone || bufferFull) {
+                boolean flush = flush(bufferKey, waitUtilDone);
+                return flush;
+            } else if (flushQueue.size() < executionOptions.getFlushQueueSize()) {
+                boolean flush = flush(bufferKey, false);
+                return flush;
+            }
+            return false;
+        } finally {
+            flushLock.unlock();
         }
-        return false;
     }
 
-    private synchronized boolean flush(String bufferKey, boolean waitUtilDone) {
+    private boolean flush(String bufferKey, boolean waitUtilDone) {
         if (!waitUtilDone && bufferMap.isEmpty()) {
             // bufferMap may have been flushed by other threads
             LOG.info("bufferMap is empty, no need to flush {}", bufferKey);
@@ -288,7 +328,7 @@ public class DorisBatchStreamLoad implements Serializable {
         return true;
     }
 
-    private synchronized void flushBuffer(String bufferKey) {
+    private void flushBuffer(String bufferKey) {
         BatchRecordBuffer buffer;
         try {
             getLock(bufferKey).writeLock().lock();

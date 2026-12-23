@@ -23,6 +23,7 @@ import org.apache.doris.flink.cfg.DorisExecutionOptions;
 import org.apache.doris.flink.cfg.DorisOptions;
 import org.apache.doris.flink.cfg.DorisReadOptions;
 import org.apache.doris.flink.cfg.DorisTlsOptions;
+import org.apache.doris.flink.exception.DorisBatchLoadException;
 import org.apache.doris.flink.sink.BackendUtil;
 import org.apache.doris.flink.sink.HttpTestUtil;
 import org.apache.doris.flink.sink.TestUtil;
@@ -39,6 +40,7 @@ import org.junit.FixMethodOrder;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
+import org.junit.rules.Timeout;
 import org.junit.runners.MethodSorters;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
@@ -50,12 +52,21 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.doris.flink.sink.batch.TestBatchBufferStream.mergeByteArrays;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
@@ -63,7 +74,10 @@ public class TestDorisBatchStreamLoad {
 
     private static final Logger LOG = LoggerFactory.getLogger(TestDorisBatchStreamLoad.class);
 
+    private static final int MIB = 1024 * 1024;
     private MockedStatic<BackendUtil> backendUtilMockedStatic;
+
+    @Rule public Timeout timeout = Timeout.seconds(30);
 
     @Rule public ExpectedException thrown = ExpectedException.none();
 
@@ -276,6 +290,268 @@ public class TestDorisBatchStreamLoad {
             Assert.assertEquals(
                     "sync_mode",
                     requests.get(1).getFirstHeader(LoadConstants.GROUP_COMMIT).getValue());
+        } finally {
+            loader.close();
+        }
+    }
+
+    private DorisBatchStreamLoad newBatchLoader(int queueSize, CloseableHttpClient client)
+            throws Exception {
+        return newBatchLoader(queueSize, 36_000_000L, client);
+    }
+
+    private DorisBatchStreamLoad newBatchLoader(
+            int queueSize, long flushIntervalMs, CloseableHttpClient client) throws Exception {
+        DorisExecutionOptions executionOptions =
+                DorisExecutionOptions.builder()
+                        .setBatchMode(true)
+                        .setBufferFlushIntervalMs(flushIntervalMs)
+                        .setBufferFlushMaxBytes(10 * MIB)
+                        .setBufferFlushMaxRows(10_000)
+                        .setFlushQueueSize(queueSize)
+                        .setMaxRetries(0)
+                        .build();
+        DorisOptions options =
+                DorisOptions.builder().setFenodes("127.0.0.1:1").setBenodes("127.0.0.1:1").build();
+        BackendUtil backend = mock(BackendUtil.class);
+        when(backend.getAvailableBackend(anyInt())).thenReturn("127.0.0.1:1");
+        HttpClientBuilder builder = mock(HttpClientBuilder.class);
+        when(builder.build()).thenReturn(client);
+        DorisBatchStreamLoad loader =
+                new DorisBatchStreamLoad(
+                        options,
+                        DorisReadOptions.defaults(),
+                        executionOptions,
+                        new LabelGenerator("label", false),
+                        0);
+        loader.setBackendUtil(backend);
+        loader.setHttpClientBuilder(builder);
+        TestUtil.waitUntilCondition(
+                loader::isLoadThreadAlive,
+                Deadline.fromNow(Duration.ofSeconds(5)),
+                10L,
+                "Load thread did not start");
+        return loader;
+    }
+
+    @Test
+    public void testCachePressureFlushesOnlyLargestTable() throws Exception {
+        CloseableHttpClient client = mock(CloseableHttpClient.class);
+        when(client.execute(any()))
+                .thenAnswer(
+                        i ->
+                                HttpTestUtil.getResponse(
+                                        HttpTestUtil.PRE_COMMIT_TABLE_RESPONSE, true));
+        DorisBatchStreamLoad loader = newBatchLoader(2, client);
+        try {
+            byte[] row = new byte[7 * MIB];
+            loader.writeRecord("db", "a", row);
+            loader.writeRecord("db", "largest", new byte[9 * MIB]);
+            loader.writeRecord("db", "b", row);
+            loader.writeRecord("db", "c", new byte[7 * MIB - 1]);
+            Assert.assertFalse(loader.intervalFlush());
+            verify(client, times(0)).execute(any());
+
+            loader.writeRecord("db", "tiny", new byte[2]);
+            ArgumentCaptor<HttpUriRequest> request = ArgumentCaptor.forClass(HttpUriRequest.class);
+            verify(client).execute(request.capture());
+            Assert.assertEquals(
+                    "/api/db/largest/_stream_load", request.getValue().getURI().getPath());
+
+            loader.writeRecord("db", "tiny", new byte[1]);
+            Assert.assertTrue(loader.checkpointFlush());
+            verify(client, times(5)).execute(any());
+        } finally {
+            loader.close();
+        }
+    }
+
+    @Test
+    public void testCachePressureWithFullQueue() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CloseableHttpClient client = slowClient(started, release);
+        DorisBatchStreamLoad loader = newBatchLoader(1, client);
+        try {
+            // Hit the row limit twice without consuming much of the byte budget.
+            byte[] row = new byte[1];
+            for (int i = 0; i < 10_000; i++) {
+                loader.writeRecord("db", "slow", row);
+            }
+            Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
+            for (int i = 0; i < 10_000; i++) {
+                loader.writeRecord("db", "queued", row);
+            }
+            loader.writeRecord("db", "a", new byte[8 * MIB]);
+            loader.writeRecord("db", "b", new byte[7 * MIB]);
+            writeWithBackpressure(loader, new byte[5 * MIB], release);
+            verify(client, times(3)).execute(any());
+            Assert.assertTrue(loader.checkpointFlush());
+            verify(client, times(5)).execute(any());
+        } finally {
+            release.countDown();
+            loader.close();
+        }
+    }
+
+    @Test
+    public void testCacheLimitWithSufficientLoadInFlight() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CloseableHttpClient client = slowClient(started, release);
+        DorisBatchStreamLoad loader = newBatchLoader(1, client);
+        try {
+            loader.writeRecord("db", "slow", new byte[10 * MIB]);
+            Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
+            loader.writeRecord("db", "a", new byte[6 * MIB]);
+            writeWithBackpressure(loader, new byte[4 * MIB], release);
+            loader.writeRecord("db", "a", new byte[1]);
+            loader.writeRecord("db", "last", new byte[1]);
+            Assert.assertTrue(loader.checkpointFlush());
+            verify(client, times(3)).execute(any());
+        } finally {
+            release.countDown();
+            loader.close();
+        }
+    }
+
+    private CloseableHttpClient slowClient(CountDownLatch started, CountDownLatch release)
+            throws Exception {
+        CloseableHttpClient client = mock(CloseableHttpClient.class);
+        when(client.execute(any()))
+                .thenAnswer(
+                        i -> {
+                            started.countDown();
+                            if (!release.await(10, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("Timed out waiting for release");
+                            }
+                            return HttpTestUtil.getResponse(
+                                    HttpTestUtil.PRE_COMMIT_TABLE_RESPONSE, true);
+                        });
+        return client;
+    }
+
+    private void writeWithBackpressure(
+            DorisBatchStreamLoad loader, byte[] row, CountDownLatch release) throws Exception {
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> write = writer.submit(() -> loader.writeRecord("db", "last", row));
+            try {
+                write.get(200, TimeUnit.MILLISECONDS);
+                Assert.fail("Write completed while the cache was full");
+            } catch (TimeoutException expected) {
+                release.countDown();
+            }
+            write.get(5, TimeUnit.SECONDS);
+        } finally {
+            writer.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testCachePressureNotBlockedByIntervalFlush() throws Exception {
+        CountDownLatch firstLoadStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirstLoad = new CountDownLatch(1);
+        CountDownLatch secondLoadStarted = new CountDownLatch(1);
+        CountDownLatch releaseSecondLoad = new CountDownLatch(1);
+        CloseableHttpClient client =
+                stalledClient(
+                        firstLoadStarted, releaseFirstLoad, secondLoadStarted, releaseSecondLoad);
+        DorisBatchStreamLoad loader = newBatchLoader(2, 1_000L, client);
+        Thread intervalFlush =
+                new Thread(
+                        () -> {
+                            try {
+                                loader.intervalFlush();
+                            } catch (Exception e) {
+                                LOG.error("interval flush failed", e);
+                            }
+                        },
+                        "test-interval-flush");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            // 999 buffers stay just below maxBlockedBytes = 10MB * (2 + 1).
+            byte[] row = new byte[31_458];
+            for (int i = 0; i < 999; i++) {
+                loader.writeRecord("db", "tbl" + i, row);
+            }
+            // Make every buffer eligible for the 1s interval flush.
+            Thread.sleep(800L);
+            intervalFlush.start();
+            Assert.assertTrue(firstLoadStarted.await(5, TimeUnit.SECONDS));
+            TestUtil.waitUntilCondition(
+                    () -> intervalFlush.getState() == Thread.State.WAITING,
+                    Deadline.fromNow(Duration.ofSeconds(5)),
+                    10L,
+                    "interval flush did not block on a full queue");
+
+            Future<?> writer = executor.submit(() -> loader.writeRecord("db", "tbl_last", row));
+            Thread.sleep(200L);
+            Assert.assertFalse("Write completed while the cache was full", writer.isDone());
+            releaseFirstLoad.countDown();
+            writer.get(5, TimeUnit.SECONDS);
+
+            Assert.assertTrue(secondLoadStarted.await(5, TimeUnit.SECONDS));
+            TestUtil.waitUntilCondition(
+                    () ->
+                            intervalFlush.isAlive()
+                                    && intervalFlush.getState() == Thread.State.WAITING,
+                    Deadline.fromNow(Duration.ofSeconds(5)),
+                    10L,
+                    "interval flush should still be enqueueing buffers");
+        } finally {
+            releaseFirstLoad.countDown();
+            releaseSecondLoad.countDown();
+            intervalFlush.join(10_000L);
+            executor.shutdownNow();
+            loader.close();
+        }
+    }
+
+    private CloseableHttpClient stalledClient(
+            CountDownLatch firstLoadStarted,
+            CountDownLatch releaseFirstLoad,
+            CountDownLatch secondLoadStarted,
+            CountDownLatch releaseSecondLoad)
+            throws Exception {
+        CloseableHttpClient client = mock(CloseableHttpClient.class);
+        AtomicInteger calls = new AtomicInteger();
+        when(client.execute(any()))
+                .thenAnswer(
+                        i -> {
+                            int call = calls.incrementAndGet();
+                            if (call == 1) {
+                                firstLoadStarted.countDown();
+                                if (!releaseFirstLoad.await(10, TimeUnit.SECONDS)) {
+                                    throw new IllegalStateException(
+                                            "Timed out waiting to release the first load");
+                                }
+                            } else if (call == 2) {
+                                secondLoadStarted.countDown();
+                                if (!releaseSecondLoad.await(10, TimeUnit.SECONDS)) {
+                                    throw new IllegalStateException(
+                                            "Timed out waiting to release the second load");
+                                }
+                            }
+                            return HttpTestUtil.getResponse(
+                                    HttpTestUtil.PRE_COMMIT_TABLE_RESPONSE, true);
+                        });
+        return client;
+    }
+
+    @Test
+    public void testCachePressurePropagatesLoadFailure() throws Exception {
+        CloseableHttpClient client = mock(CloseableHttpClient.class);
+        CloseableHttpResponse failure = HttpTestUtil.getResponse("server error", false);
+        when(client.execute(any())).thenReturn(failure);
+        DorisBatchStreamLoad loader = newBatchLoader(1, client);
+        try {
+            byte[] row = new byte[7 * MIB];
+            loader.writeRecord("db", "a", row);
+            loader.writeRecord("db", "b", row);
+            thrown.expect(DorisBatchLoadException.class);
+            thrown.expectMessage("stream load error");
+            loader.writeRecord("db", "c", row);
         } finally {
             loader.close();
         }
