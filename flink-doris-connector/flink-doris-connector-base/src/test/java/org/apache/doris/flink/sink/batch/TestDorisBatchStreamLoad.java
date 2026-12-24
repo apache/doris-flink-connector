@@ -53,12 +53,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.doris.flink.sink.batch.TestBatchBufferStream.mergeByteArrays;
 import static org.mockito.ArgumentMatchers.any;
@@ -384,7 +381,8 @@ public class TestDorisBatchStreamLoad {
             }
             loader.writeRecord("db", "a", new byte[8 * MIB]);
             loader.writeRecord("db", "b", new byte[7 * MIB]);
-            writeWithBackpressure(loader, new byte[5 * MIB], release);
+            writeWithBackpressure(
+                    loader, new byte[5 * MIB], release, CachePressureWait.FLUSH_QUEUE_PUT);
             verify(client, times(3)).execute(any());
             Assert.assertTrue(loader.checkpointFlush());
             verify(client, times(5)).execute(any());
@@ -404,7 +402,8 @@ public class TestDorisBatchStreamLoad {
             loader.writeRecord("db", "slow", new byte[10 * MIB]);
             Assert.assertTrue(started.await(5, TimeUnit.SECONDS));
             loader.writeRecord("db", "a", new byte[6 * MIB]);
-            writeWithBackpressure(loader, new byte[4 * MIB], release);
+            writeWithBackpressure(
+                    loader, new byte[4 * MIB], release, CachePressureWait.CONDITION_AWAIT);
             loader.writeRecord("db", "a", new byte[1]);
             loader.writeRecord("db", "last", new byte[1]);
             Assert.assertTrue(loader.checkpointFlush());
@@ -431,21 +430,178 @@ public class TestDorisBatchStreamLoad {
         return client;
     }
 
+    private enum CachePressureWait {
+        CONDITION_AWAIT,
+        FLUSH_QUEUE_PUT
+    }
+
     private void writeWithBackpressure(
-            DorisBatchStreamLoad loader, byte[] row, CountDownLatch release) throws Exception {
-        ExecutorService writer = Executors.newSingleThreadExecutor();
+            DorisBatchStreamLoad loader,
+            byte[] row,
+            CountDownLatch release,
+            CachePressureWait expectedWait)
+            throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread writer = startWriter("last", row, loader, failure);
         try {
-            Future<?> write = writer.submit(() -> loader.writeRecord("db", "last", row));
-            try {
-                write.get(200, TimeUnit.MILLISECONDS);
-                Assert.fail("Write completed while the cache was full");
-            } catch (TimeoutException expected) {
-                release.countDown();
-            }
-            write.get(5, TimeUnit.SECONDS);
+            awaitWriterCachePressureWait(writer, failure, expectedWait);
+            release.countDown();
+            joinOrInterrupt(writer, "test-cache-pressure-writer");
+            assertNoFailure(failure, "test-cache-pressure-writer");
         } finally {
-            writer.shutdownNow();
+            release.countDown();
+            stopThread(writer, "test-cache-pressure-writer");
         }
+    }
+
+    private Thread startWriter(
+            String table,
+            byte[] row,
+            DorisBatchStreamLoad loader,
+            AtomicReference<Throwable> failure) {
+        Thread writer =
+                new Thread(
+                        () -> {
+                            try {
+                                loader.writeRecord("db", table, row);
+                            } catch (Throwable t) {
+                                failure.set(t);
+                            }
+                        },
+                        "test-cache-pressure-writer");
+        writer.start();
+        return writer;
+    }
+
+    private void awaitWriterCachePressureWait(
+            Thread writer, AtomicReference<Throwable> failure, CachePressureWait expectedWait)
+            throws Exception {
+        Deadline deadline = Deadline.fromNow(Duration.ofSeconds(5));
+        while (deadline.hasTimeLeft()) {
+            if (isWriterWaitingOnCachePressure(writer, expectedWait)) {
+                return;
+            }
+            if (!writer.isAlive()) {
+                break;
+            }
+            Thread.sleep(10L);
+        }
+        Assert.fail(
+                "Writer did not enter expected cache-pressure wait "
+                        + expectedWait
+                        + ", failure: "
+                        + failure.get()
+                        + "\n"
+                        + threadDiagnostics(writer));
+    }
+
+    private boolean isWriterWaitingOnCachePressure(Thread writer, CachePressureWait expectedWait) {
+        if (!writer.isAlive()) {
+            return false;
+        }
+        Thread.State state = writer.getState();
+        StackTraceElement[] stack = writer.getStackTrace();
+        if (expectedWait == CachePressureWait.CONDITION_AWAIT) {
+            return state == Thread.State.TIMED_WAITING
+                    && hasFrame(stack, "java.util.concurrent.locks.LockSupport", "parkNanos")
+                    && hasClass(
+                            stack,
+                            "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
+                    && hasFrame(
+                            stack,
+                            "org.apache.doris.flink.sink.batch.DorisBatchStreamLoad",
+                            "writeRecord")
+                    && !hasFrame(stack, "java.util.concurrent.LinkedBlockingDeque", "put");
+        }
+        return state == Thread.State.WAITING
+                && hasFrame(stack, "java.util.concurrent.LinkedBlockingDeque", "put")
+                && hasFrame(
+                        stack,
+                        "org.apache.doris.flink.sink.batch.DorisBatchStreamLoad",
+                        "putRecordToFlushQueue")
+                && hasFrame(
+                        stack,
+                        "org.apache.doris.flink.sink.batch.DorisBatchStreamLoad",
+                        "flushOnCachePressure")
+                && hasFrame(
+                        stack,
+                        "org.apache.doris.flink.sink.batch.DorisBatchStreamLoad",
+                        "writeRecord");
+    }
+
+    private boolean isIntervalFlushBlockedOnFullQueue(Thread intervalFlush) {
+        if (!intervalFlush.isAlive() || intervalFlush.getState() != Thread.State.WAITING) {
+            return false;
+        }
+        StackTraceElement[] stack = intervalFlush.getStackTrace();
+        return hasFrame(stack, "java.util.concurrent.LinkedBlockingDeque", "put")
+                && hasFrame(
+                        stack,
+                        "org.apache.doris.flink.sink.batch.DorisBatchStreamLoad",
+                        "putRecordToFlushQueue");
+    }
+
+    private static boolean hasFrame(
+            StackTraceElement[] stack, String className, String methodName) {
+        for (StackTraceElement frame : stack) {
+            if (className.equals(frame.getClassName())
+                    && methodName.equals(frame.getMethodName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasClass(StackTraceElement[] stack, String className) {
+        for (StackTraceElement frame : stack) {
+            if (className.equals(frame.getClassName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String threadDiagnostics(Thread thread) {
+        StringBuilder builder =
+                new StringBuilder(thread.getName()).append(" state=").append(thread.getState());
+        for (StackTraceElement frame : thread.getStackTrace()) {
+            builder.append("\n  at ").append(frame);
+        }
+        return builder.toString();
+    }
+
+    private void assertNoFailure(AtomicReference<Throwable> failure, String threadName) {
+        Throwable error = failure.get();
+        if (error != null) {
+            throw new AssertionError(threadName + " failed", error);
+        }
+    }
+
+    private void joinOrInterrupt(Thread thread, String threadName) throws InterruptedException {
+        if (thread == null) {
+            return;
+        }
+        thread.join(5_000L);
+        if (thread.isAlive()) {
+            thread.interrupt();
+            thread.join(5_000L);
+        }
+        Assert.assertFalse(
+                threadName + " did not exit:\n" + threadDiagnostics(thread), thread.isAlive());
+    }
+
+    private void stopThread(Thread thread, String threadName) {
+        if (thread == null || !thread.isAlive()) {
+            return;
+        }
+        thread.interrupt();
+        try {
+            thread.join(5_000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        Assert.assertFalse(
+                threadName + " did not exit:\n" + threadDiagnostics(thread), thread.isAlive());
     }
 
     @Test
@@ -458,21 +614,24 @@ public class TestDorisBatchStreamLoad {
                 stalledClient(
                         firstLoadStarted, releaseFirstLoad, secondLoadStarted, releaseSecondLoad);
         DorisBatchStreamLoad loader = newBatchLoader(2, 1_000L, client);
+        AtomicReference<Throwable> intervalFailure = new AtomicReference<>();
         Thread intervalFlush =
                 new Thread(
                         () -> {
                             try {
                                 loader.intervalFlush();
-                            } catch (Exception e) {
-                                LOG.error("interval flush failed", e);
+                            } catch (Throwable t) {
+                                intervalFailure.set(t);
                             }
                         },
                         "test-interval-flush");
-        ExecutorService executor = Executors.newSingleThreadExecutor();
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = null;
+        Throwable testFailure = null;
         try {
-            // 999 buffers stay just below maxBlockedBytes = 10MB * (2 + 1).
-            byte[] row = new byte[31_458];
-            for (int i = 0; i < 999; i++) {
+            // 7 tables x 4MiB stay below maxBlockedBytes = 10MiB * (2 + 1).
+            byte[] row = new byte[4 * MIB];
+            for (int i = 0; i < 7; i++) {
                 loader.writeRecord("db", "tbl" + i, row);
             }
             // Make every buffer eligible for the 1s interval flush.
@@ -480,31 +639,43 @@ public class TestDorisBatchStreamLoad {
             intervalFlush.start();
             Assert.assertTrue(firstLoadStarted.await(5, TimeUnit.SECONDS));
             TestUtil.waitUntilCondition(
-                    () -> intervalFlush.getState() == Thread.State.WAITING,
+                    () -> isIntervalFlushBlockedOnFullQueue(intervalFlush),
                     Deadline.fromNow(Duration.ofSeconds(5)),
                     10L,
                     "interval flush did not block on a full queue");
 
-            Future<?> writer = executor.submit(() -> loader.writeRecord("db", "tbl_last", row));
-            Thread.sleep(200L);
-            Assert.assertFalse("Write completed while the cache was full", writer.isDone());
+            writer = startWriter("tbl_last", row, loader, writerFailure);
+            awaitWriterCachePressureWait(writer, writerFailure, CachePressureWait.CONDITION_AWAIT);
             releaseFirstLoad.countDown();
-            writer.get(5, TimeUnit.SECONDS);
+            joinOrInterrupt(writer, "test-cache-pressure-writer");
+            assertNoFailure(writerFailure, "test-cache-pressure-writer");
 
             Assert.assertTrue(secondLoadStarted.await(5, TimeUnit.SECONDS));
             TestUtil.waitUntilCondition(
-                    () ->
-                            intervalFlush.isAlive()
-                                    && intervalFlush.getState() == Thread.State.WAITING,
+                    () -> isIntervalFlushBlockedOnFullQueue(intervalFlush),
                     Deadline.fromNow(Duration.ofSeconds(5)),
                     10L,
                     "interval flush should still be enqueueing buffers");
+        } catch (Throwable t) {
+            testFailure = t;
+            throw t;
         } finally {
             releaseFirstLoad.countDown();
             releaseSecondLoad.countDown();
-            intervalFlush.join(10_000L);
-            executor.shutdownNow();
-            loader.close();
+            try {
+                joinOrInterrupt(writer, "test-cache-pressure-writer");
+                joinOrInterrupt(intervalFlush, "test-interval-flush");
+                assertNoFailure(writerFailure, "test-cache-pressure-writer");
+                assertNoFailure(intervalFailure, "test-interval-flush");
+            } catch (Throwable cleanupFailure) {
+                if (testFailure != null) {
+                    testFailure.addSuppressed(cleanupFailure);
+                } else {
+                    throw cleanupFailure;
+                }
+            } finally {
+                loader.close();
+            }
         }
     }
 
