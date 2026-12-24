@@ -454,7 +454,9 @@ public class DorisConfigOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Doris table used to persist completed checkpoint offsets and resume new jobs without restored Source state");
+                            "Doris table used to persist completed source checkpoint offsets and resume new jobs without restored source state. "
+                                    + "A stateless restart from this offset may skip rows if a downstream sink has not committed. "
+                                    + "Restore the job from Flink checkpoint or savepoint state when end-to-end exactly-once recovery is required.");
     public static final ConfigOption<String> SOURCE_CHANGELOG_CONSUMER_ID =
             ConfigOptions.key("source.changelog.consumer-id")
                     .stringType()
