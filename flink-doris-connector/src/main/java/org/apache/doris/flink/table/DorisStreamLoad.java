@@ -108,7 +108,11 @@ public class DorisStreamLoad implements Serializable {
     }
 
     public void load(String value) throws StreamLoadException {
-        LoadResponse loadResponse = loadBatch(value);
+        load(new StringEntity(value, StandardCharsets.UTF_8));
+    }
+
+    void load(StringEntity entity) throws StreamLoadException {
+        LoadResponse loadResponse = loadBatch(entity);
         LOG.info("stream load response:{}", loadResponse);
         if (loadResponse.status != 200) {
             throw new StreamLoadException("stream load error: " + loadResponse.respContent);
@@ -125,7 +129,7 @@ public class DorisStreamLoad implements Serializable {
         }
     }
 
-    private LoadResponse loadBatch(String value) {
+    private LoadResponse loadBatch(StringEntity entity) {
         String label = streamLoadProp.getProperty("label");
         if (StringUtils.isBlank(label)) {
             label = String.format("%s_%s", labelPrefix,
@@ -141,7 +145,6 @@ public class DorisStreamLoad implements Serializable {
             for (Map.Entry<Object, Object> entry : streamLoadProp.entrySet()) {
                 put.setHeader(String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
             }
-            StringEntity entity = new StringEntity(value, "UTF-8");
             put.setEntity(entity);
 
             try (CloseableHttpClient httpClient = httpClientBuilder.build()){

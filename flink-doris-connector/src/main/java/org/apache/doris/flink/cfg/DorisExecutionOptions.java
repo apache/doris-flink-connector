@@ -66,7 +66,7 @@ public class DorisExecutionOptions implements Serializable {
     public static DorisExecutionOptions defaults() {
         Properties pro = new Properties();
         pro.setProperty("format", "json");
-        pro.setProperty("strip_outer_array", "true");
+        pro.setProperty("read_json_by_line", "true");
         return new Builder().setStreamLoadProp(pro).build();
     }
 

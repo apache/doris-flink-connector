@@ -34,6 +34,7 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CollectionUtil;
+import org.apache.http.entity.StringEntity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,7 +49,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.StringJoiner;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -84,7 +88,7 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
     private final boolean jsonFormat;
     private final RowData.FieldGetter[] fieldGetters;
     private final LogicalType[] logicalTypes;
-    private final List batch = new ArrayList<>();
+    private final List<String> batch = new ArrayList<>();
     private long batchBytes = 0L;
     private String fieldDelimiter;
     private String lineDelimiter;
@@ -99,6 +103,8 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
     private transient volatile boolean closed = false;
     private transient ScheduledExecutorService scheduler;
     private transient ScheduledFuture<?> scheduledFuture;
+    private transient ExecutorService loadExecutor;
+    private transient Future<?> pendingLoad;
     private transient volatile Exception flushException;
 
     public DorisDynamicOutputFormat(DorisOptions option,
@@ -110,7 +116,7 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
         this.readOptions = readOptions;
         this.executionOptions = executionOptions;
         this.fieldNames = fieldNames;
-        this.jsonFormat = FORMAT_JSON_VALUE.equals(executionOptions.getStreamLoadProp().getProperty(FORMAT_KEY));
+        this.jsonFormat = FORMAT_JSON_VALUE.equalsIgnoreCase(executionOptions.getStreamLoadProp().getProperty(FORMAT_KEY));
         this.keysType = parseKeysType();
 
 
@@ -148,6 +154,16 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
 
     private void handleStreamloadProp() {
         Properties streamLoadProp = executionOptions.getStreamLoadProp();
+        if (jsonFormat) {
+            Object stripOuterArray = streamLoadProp.remove("strip_outer_array");
+            Object readByLine = streamLoadProp.setProperty("read_json_by_line", "true");
+            if ("true".equalsIgnoreCase(String.valueOf(stripOuterArray))) {
+                LOG.warn("Ignoring strip_outer_array=true because JSON records are sent one per line.");
+            }
+            if (readByLine != null && !Boolean.parseBoolean(readByLine.toString())) {
+                LOG.warn("Overriding read_json_by_line={} with true for JSON records.", readByLine);
+            }
+        }
         boolean ifEscape = Boolean.parseBoolean(streamLoadProp.getProperty(ESCAPE_DELIMITERS_KEY, ESCAPE_DELIMITERS_DEFAULT));
         if (ifEscape) {
             this.fieldDelimiter = escapeString(streamLoadProp.getProperty(FIELD_DELIMITER_KEY,
@@ -210,14 +226,15 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
                 readOptions,
                 executionOptions.getLabelPrefix());
 
+        loadExecutor = Executors.newSingleThreadExecutor(new ExecutorThreadFactory("doris-async-streamload"));
         if (executionOptions.getBatchIntervalMs() != 0 && executionOptions.getBatchSize() != 1) {
             this.scheduler = Executors.newScheduledThreadPool(1, new ExecutorThreadFactory("doris-streamload-output" +
                     "-format"));
             this.scheduledFuture = this.scheduler.scheduleWithFixedDelay(() -> {
                 synchronized (DorisDynamicOutputFormat.this) {
-                    if (!closed) {
+                    if (!closed && flushException == null) {
                         try {
-                            flush();
+                            flushAsync();
                         } catch (Exception e) {
                             flushException = e;
                         }
@@ -227,9 +244,9 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
         }
     }
 
-    private void checkFlushException() {
+    private void checkFlushException() throws IOException {
         if (flushException != null) {
-            throw new RuntimeException("Writing records to streamload failed.", flushException);
+            throw new IOException("Writing records to streamload failed.", flushException);
         }
     }
 
@@ -239,11 +256,11 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
         addBatch(row);
         if ((executionOptions.getBatchSize() > 0 && batch.size() >= executionOptions.getBatchSize())
                 || batchBytes >= executionOptions.getMaxBatchBytes()) {
-            flush();
+            flushAsync();
         }
     }
 
-    private void addBatch(T row) {
+    private void addBatch(T row) throws IOException {
         if (row instanceof RowData) {
             RowData rowData = (RowData) row;
             Map<String, String> valueMap = new HashMap<>();
@@ -275,11 +292,10 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
                     value.add(parseDeleteSign(rowData.getRowKind()));
                 }
             }
-            Object data = jsonFormat ? valueMap : value.toString();
-            batch.add(data);
+            batch.add(jsonFormat ? OBJECT_MAPPER.writeValueAsString(valueMap) : value.toString());
         } else if (row instanceof String) {
             batchBytes += ((String) row).getBytes(StandardCharsets.UTF_8).length;
-            batch.add(row);
+            batch.add((String) row);
         } else {
             throw new RuntimeException("The type of element should be 'RowData' or 'String' only.");
         }
@@ -312,6 +328,7 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
                 LOG.warn("Writing records to doris failed.", e);
                 throw new RuntimeException("Writing records to doris failed.", e);
             } finally {
+                loadExecutor.shutdownNow();
                 this.dorisStreamLoad.close();
             }
         }
@@ -320,28 +337,53 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
 
     public synchronized void flush() throws IOException {
         checkFlushException();
+        flushAsync();
+        // Checkpoint and close must wait for the last submitted batch even if the buffer is empty.
+        waitForStreamLoadFinish();
+    }
+
+    private void flushAsync() throws IOException {
         if (batch.isEmpty()) {
             return;
         }
-        String result;
-        if (jsonFormat) {
-            if (batch.get(0) instanceof String) {
-                result = batch.toString();
-            } else {
-                result = OBJECT_MAPPER.writeValueAsString(batch);
+        // Wait for the previous batch to finish before submitting the current one.
+        waitForStreamLoadFinish();
+        StringEntity entity = new StringEntity(String.join(lineDelimiter, batch), StandardCharsets.UTF_8);
+        pendingLoad = loadExecutor.submit(() -> {
+            try {
+                loadWithRetries(entity);
+                return null;
+            } catch (Exception e) {
+                flushException = e;
+                throw e;
             }
-        } else {
-            result = String.join(this.lineDelimiter, batch);
-        }
+        });
+        batch.clear();
+        batchBytes = 0;
+    }
 
+    private void waitForStreamLoadFinish() throws IOException {
+        if (pendingLoad == null) {
+            return;
+        }
+        try {
+            pendingLoad.get();
+            pendingLoad = null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for Stream Load", e);
+        } catch (ExecutionException e) {
+            throw new IOException(e.getCause());
+        }
+    }
+
+    private void loadWithRetries(StringEntity entity) throws IOException {
         // refresh backend
         dorisStreamLoad.setHostPort(getAvailableBackend());
 
         for (int i = 0; i <= executionOptions.getMaxRetries(); i++) {
             try {
-                dorisStreamLoad.load(result);
-                batch.clear();
-                batchBytes = 0;
+                dorisStreamLoad.load(entity);
                 break;
             } catch (StreamLoadException e) {
                 LOG.error("doris sink error, retry times = {}", i, e);
