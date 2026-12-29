@@ -27,14 +27,23 @@ import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.VarCharType;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.ExceptionUtils;
+import org.apache.http.HttpEntity;
+import org.apache.http.util.EntityUtils;
+import org.apache.log4j.Logger;
+import org.apache.log4j.PatternLayout;
+import org.apache.log4j.WriterAppender;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Properties;
 import java.util.Scanner;
 import java.util.concurrent.BlockingQueue;
@@ -45,12 +54,15 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class TestDorisDynamicOutputFormat {
+    private final StringWriter loadLog = new StringWriter();
+    private final WriterAppender appender = new WriterAppender(new PatternLayout("[%t] %m%n"), loadLog);
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final BlockingQueue<String> requests = new LinkedBlockingQueue<>();
     private final BlockingQueue<String> replies = new LinkedBlockingQueue<>();
@@ -90,13 +102,22 @@ public class TestDorisDynamicOutputFormat {
             exchange.close();
         });
         server.start();
+        Logger.getLogger(DorisStreamLoad.class).addAppender(appender);
     }
 
     private void open() throws IOException {
         DorisOptions options = new DorisOptions("127.0.0.1:" + server.getAddress().getPort(), "test", "", "db.tbl");
         output = new DorisDynamicOutputFormat<>(options, DorisReadOptions.defaults(), execution.build(),
                 new LogicalType[]{new VarCharType()}, new String[]{"text"});
-        output.open(0, 1);
+        output.open(3, 4);
+    }
+
+    private void assertLoadLog(String trigger) {
+        String label = headers.getFirst("label");
+        assertTrue(label.matches("flink_connector_[0-9a-f]{32}"));
+        assertTrue(loadLog.toString(), loadLog.toString().contains(
+                "[doris-async-streamload-3-thread-1] stream load started for " + label
+                        + " on host 127.0.0.1:" + server.getAddress().getPort() + ", table=db.tbl, trigger=" + trigger));
     }
 
     @After
@@ -108,6 +129,8 @@ public class TestDorisDynamicOutputFormat {
                 output.close();
             }
         } finally {
+            Logger.getLogger(DorisStreamLoad.class).removeAppender(appender);
+            appender.close();
             if (server != null) {
                 server.stop(0);
             }
@@ -134,6 +157,7 @@ public class TestDorisDynamicOutputFormat {
         assertEquals("{\"id\":1}\n{\"id\":2}", requests.remove());
         assertEquals("true", headers.getFirst("read_json_by_line"));
         assertNull(headers.getFirst("strip_outer_array"));
+        assertLoadLog("CLOSE");
     }
 
     @Test
@@ -161,16 +185,78 @@ public class TestDorisDynamicOutputFormat {
     }
 
     @Test
+    public void batchBodyIsRepeatableWithEmptyRowsAndMultibyteDelimiter() throws Exception {
+        HttpEntity entity = DorisDynamicOutputFormat.createBatchEntity(
+                Arrays.asList(new byte[0], "中文".getBytes(StandardCharsets.UTF_8), new byte[0]), "。");
+        byte[] expected = "。中文。".getBytes(StandardCharsets.UTF_8);
+        assertTrue(entity.isRepeatable());
+        assertEquals(expected.length, entity.getContentLength());
+        assertArrayEquals(expected, EntityUtils.toByteArray(entity));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        entity.writeTo(out);
+        assertArrayEquals(expected, out.toByteArray());
+        assertArrayEquals(expected, EntityUtils.toByteArray(entity));
+    }
+
+    @Test
+    public void rowDataAndStringUseTheSameSerializedByteThreshold() throws Exception {
+        String first = "{\"text\":\"中\\n\"}";
+        String second = "{\"text\":\"😀\"}";
+        String body = first + "\n" + second;
+        // The rows are 16 and 15 UTF-8 bytes. Only Content-Length includes the newline.
+        execution.setMaxBatchBytes(31L);
+        open();
+        replies.add("Success");
+        output.writeRecord(GenericRowData.of(StringData.fromString("中\n")));
+        output.writeRecord(GenericRowData.of(StringData.fromString("😀")));
+        assertEquals(body, requests.poll(5, TimeUnit.SECONDS));
+        assertEquals("32", headers.getFirst("Content-Length"));
+        assertLoadLog("BATCH_BYTES");
+
+        replies.add("Success");
+        output.writeRecord(first);
+        output.writeRecord(second);
+        assertEquals(body, requests.poll(5, TimeUnit.SECONDS));
+        assertEquals("32", headers.getFirst("Content-Length"));
+        assertLoadLog("BATCH_BYTES");
+    }
+
+    @Test
+    public void csvRetriesWithEscapedDelimitersAndDeleteSigns() throws Exception {
+        properties.setProperty("format", "csv");
+        properties.setProperty("escape_delimiters", "true");
+        properties.setProperty("column_separator", "\\x01");
+        properties.setProperty("line_delimiter", "\\x02\\x03");
+        // Include column separators and delete signs in the 10-byte and 4-byte rows.
+        execution.setMaxRetries(1).setEnableDelete(true).setMaxBatchBytes(14L);
+        open();
+        output.writeRecord(GenericRowData.of(StringData.fromString("中文\nx")));
+        GenericRowData deleted = new GenericRowData(1);
+        deleted.setRowKind(RowKind.DELETE);
+        output.writeRecord(deleted);
+        replies.add("Fail");
+        replies.add("Success");
+        output.close();
+        String body = "中文\nx\u00010\u0002\u0003\\N\u00011";
+        assertEquals(body, requests.remove());
+        assertEquals(body, requests.remove());
+        assertEquals(String.valueOf(body.getBytes(StandardCharsets.UTF_8).length), headers.getFirst("Content-Length"));
+        assertLoadLog("BATCH_BYTES");
+    }
+
+    @Test
     public void buffersNextBatchWhileLoadingAndWaitsForBothOnCheckpoint() throws Exception {
         execution.setBatchSize(2);
         open();
         Future<?> writes = write("{\"id\":1}", "{\"id\":2}", "{\"id\":3}");
         assertEquals("{\"id\":1}\n{\"id\":2}", requests.poll(5, TimeUnit.SECONDS));
+        assertLoadLog("BATCH_SIZE");
         writes.get(2, TimeUnit.SECONDS);
         Future<?> checkpoint = checkpoint();
         assertNull(requests.poll(200, TimeUnit.MILLISECONDS));
         replies.add("Success");
         assertEquals("{\"id\":3}", requests.poll(5, TimeUnit.SECONDS));
+        assertLoadLog("CHECKPOINT");
         assertBlocked(checkpoint);
         replies.add("Publish Timeout");
         checkpoint.get(5, TimeUnit.SECONDS);
@@ -183,6 +269,7 @@ public class TestDorisDynamicOutputFormat {
         // The legacy byte threshold excludes row delimiters.
         Future<?> write = write("{}", "{}", "{}");
         assertEquals("{}\n{}\n{}", requests.poll(5, TimeUnit.SECONDS));
+        assertLoadLog("BATCH_BYTES");
         write.get(2, TimeUnit.SECONDS);
         Future<?> checkpoint = checkpoint();
         assertBlocked(checkpoint);
@@ -237,6 +324,25 @@ public class TestDorisDynamicOutputFormat {
     }
 
     @Test
+    public void intervalSkipsPendingLoadAndFlushesBufferedRowsOnNextTick() throws Exception {
+        execution.setBatchIntervalMs(30L);
+        open();
+        output.writeRecord("{\"id\":1}");
+        assertEquals("{\"id\":1}", requests.poll(5, TimeUnit.SECONDS));
+        output.writeRecord("{\"id\":2}");
+        // The tick must return before the server acknowledges the first request.
+        executor.submit(output::flushOnInterval).get(2, TimeUnit.SECONDS);
+        assertNull(requests.poll());
+        write("{\"id\":3}").get(2, TimeUnit.SECONDS);
+        replies.add("Success");
+        assertEquals("{\"id\":2}\n{\"id\":3}", requests.poll(5, TimeUnit.SECONDS));
+        assertLoadLog("INTERVAL");
+        replies.add("Success");
+        output.close();
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
     public void timerRetriesTheSameBody() throws Exception {
         execution.setMaxRetries(1).setBatchIntervalMs(20L);
         open();
@@ -244,8 +350,10 @@ public class TestDorisDynamicOutputFormat {
         replies.add("Success");
         output.writeRecord("{\"name\":\"北京\"}");
         assertEquals("{\"name\":\"北京\"}", requests.poll(5, TimeUnit.SECONDS));
+        assertLoadLog("INTERVAL");
         output.flush();
         assertEquals("{\"name\":\"北京\"}", requests.remove());
+        assertLoadLog("INTERVAL");
     }
 
     private Future<?> write(String... records) {

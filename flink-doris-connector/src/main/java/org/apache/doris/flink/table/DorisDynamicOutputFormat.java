@@ -25,6 +25,7 @@ import org.apache.doris.flink.exception.StreamLoadException;
 import org.apache.doris.flink.rest.RestService;
 import org.apache.doris.flink.rest.models.BackendV2;
 import org.apache.doris.flink.rest.models.Schema;
+import org.apache.doris.flink.table.DorisStreamLoad.FlushReason;
 import org.apache.flink.api.common.io.RichOutputFormat;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.util.ExecutorThreadFactory;
@@ -34,7 +35,10 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CollectionUtil;
-import org.apache.http.entity.StringEntity;
+import org.apache.http.HttpEntity;
+import org.apache.http.entity.ContentProducer;
+import org.apache.http.entity.ContentType;
+import org.apache.http.entity.EntityTemplate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -88,7 +92,7 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
     private final boolean jsonFormat;
     private final RowData.FieldGetter[] fieldGetters;
     private final LogicalType[] logicalTypes;
-    private final List<String> batch = new ArrayList<>();
+    private List<byte[]> batch = new ArrayList<>();
     private long batchBytes = 0L;
     private String fieldDelimiter;
     private String lineDelimiter;
@@ -226,21 +230,30 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
                 readOptions,
                 executionOptions.getLabelPrefix());
 
-        loadExecutor = Executors.newSingleThreadExecutor(new ExecutorThreadFactory("doris-async-streamload"));
+        loadExecutor = Executors.newSingleThreadExecutor(new ExecutorThreadFactory("doris-async-streamload-" + subtaskId));
         if (executionOptions.getBatchIntervalMs() != 0 && executionOptions.getBatchSize() != 1) {
             this.scheduler = Executors.newScheduledThreadPool(1, new ExecutorThreadFactory("doris-streamload-output" +
                     "-format"));
-            this.scheduledFuture = this.scheduler.scheduleWithFixedDelay(() -> {
-                synchronized (DorisDynamicOutputFormat.this) {
-                    if (!closed && flushException == null) {
-                        try {
-                            flushAsync();
-                        } catch (Exception e) {
-                            flushException = e;
-                        }
-                    }
-                }
-            }, executionOptions.getBatchIntervalMs(), executionOptions.getBatchIntervalMs(), TimeUnit.MILLISECONDS);
+            long interval = executionOptions.getBatchIntervalMs();
+            this.scheduledFuture = this.scheduler.scheduleWithFixedDelay(
+                    this::flushOnInterval, interval, interval, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    synchronized void flushOnInterval() {
+        if (closed || flushException != null) {
+            return;
+        }
+        // Skip this tick and keep buffering while the previous load is in flight.
+        if (pendingLoad != null && !pendingLoad.isDone()) {
+            return;
+        }
+        try {
+            flushAsync(FlushReason.INTERVAL);
+        } catch (Exception e) {
+            if (flushException == null) {
+                flushException = e;
+            }
         }
     }
 
@@ -254,13 +267,15 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
     public synchronized void writeRecord(T row) throws IOException {
         checkFlushException();
         addBatch(row);
-        if ((executionOptions.getBatchSize() > 0 && batch.size() >= executionOptions.getBatchSize())
-                || batchBytes >= executionOptions.getMaxBatchBytes()) {
-            flushAsync();
+        if (executionOptions.getBatchSize() > 0 && batch.size() >= executionOptions.getBatchSize()) {
+            flushAsync(FlushReason.BATCH_SIZE);
+        } else if (batchBytes >= executionOptions.getMaxBatchBytes()) {
+            flushAsync(FlushReason.BATCH_BYTES);
         }
     }
 
     private void addBatch(T row) throws IOException {
+        String record;
         if (row instanceof RowData) {
             RowData rowData = (RowData) row;
             Map<String, String> valueMap = new HashMap<>();
@@ -272,16 +287,9 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
                     field = Date.valueOf(LocalDate.ofEpochDay((int) field));
                 }
                 if (jsonFormat) {
-                    String data = field != null ? field.toString() : null;
-                    valueMap.put(this.fieldNames[i], data);
-                    batchBytes += this.fieldNames[i].getBytes(StandardCharsets.UTF_8).length;
-                    if (data != null) {
-                        batchBytes += data.getBytes(StandardCharsets.UTF_8).length;
-                    }
+                    valueMap.put(this.fieldNames[i], field != null ? field.toString() : null);
                 } else {
-                    String data = field != null ? field.toString() : NULL_VALUE;
-                    value.add(data);
-                    batchBytes += data.getBytes(StandardCharsets.UTF_8).length;
+                    value.add(field != null ? field.toString() : NULL_VALUE);
                 }
             }
             // add doris delete sign
@@ -292,13 +300,15 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
                     value.add(parseDeleteSign(rowData.getRowKind()));
                 }
             }
-            batch.add(jsonFormat ? OBJECT_MAPPER.writeValueAsString(valueMap) : value.toString());
+            record = jsonFormat ? OBJECT_MAPPER.writeValueAsString(valueMap) : value.toString();
         } else if (row instanceof String) {
-            batchBytes += ((String) row).getBytes(StandardCharsets.UTF_8).length;
-            batch.add((String) row);
+            record = (String) row;
         } else {
             throw new RuntimeException("The type of element should be 'RowData' or 'String' only.");
         }
+        byte[] bytes = record.getBytes(StandardCharsets.UTF_8);
+        batchBytes += bytes.length;
+        batch.add(bytes);
     }
 
     private String parseDeleteSign(RowKind rowKind) {
@@ -323,7 +333,7 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
             }
 
             try {
-                flush();
+                flush(FlushReason.CLOSE);
             } catch (Exception e) {
                 LOG.warn("Writing records to doris failed.", e);
                 throw new RuntimeException("Writing records to doris failed.", e);
@@ -336,30 +346,58 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
     }
 
     public synchronized void flush() throws IOException {
+        flush(FlushReason.CHECKPOINT);
+    }
+
+    private void flush(FlushReason reason) throws IOException {
         checkFlushException();
-        flushAsync();
+        flushAsync(reason);
         // Checkpoint and close must wait for the last submitted batch even if the buffer is empty.
         waitForStreamLoadFinish();
     }
 
-    private void flushAsync() throws IOException {
+    private void flushAsync(FlushReason reason) throws IOException {
         if (batch.isEmpty()) {
             return;
         }
         // Wait for the previous batch to finish before submitting the current one.
         waitForStreamLoadFinish();
-        StringEntity entity = new StringEntity(String.join(lineDelimiter, batch), StandardCharsets.UTF_8);
+        // Keep the submitted rows intact until the last retry finishes.
+        List<byte[]> rows = batch;
         pendingLoad = loadExecutor.submit(() -> {
             try {
-                loadWithRetries(entity);
+                loadWithRetries(createBatchEntity(rows, lineDelimiter), reason);
                 return null;
             } catch (Exception e) {
                 flushException = e;
                 throw e;
             }
         });
-        batch.clear();
+        batch = new ArrayList<>();
         batchBytes = 0;
+    }
+
+    static HttpEntity createBatchEntity(List<byte[]> rows, String lineDelimiter) {
+        byte[] delimiter = lineDelimiter.getBytes(StandardCharsets.UTF_8);
+        long contentLength = rows.stream().mapToLong(row -> row.length).sum()
+                + (long) Math.max(0, rows.size() - 1) * delimiter.length;
+        ContentProducer producer = out -> {
+            for (int i = 0; i < rows.size(); i++) {
+                if (i > 0) {
+                    out.write(delimiter);
+                }
+                out.write(rows.get(i));
+            }
+            out.flush();
+        };
+        EntityTemplate entity = new EntityTemplate(producer) {
+            @Override
+            public long getContentLength() {
+                return contentLength;
+            }
+        };
+        entity.setContentType(ContentType.TEXT_PLAIN.withCharset(StandardCharsets.UTF_8).toString());
+        return entity;
     }
 
     private void waitForStreamLoadFinish() throws IOException {
@@ -377,13 +415,13 @@ public class DorisDynamicOutputFormat<T> extends RichOutputFormat<T> {
         }
     }
 
-    private void loadWithRetries(StringEntity entity) throws IOException {
+    private void loadWithRetries(HttpEntity entity, FlushReason reason) throws IOException {
         // refresh backend
         dorisStreamLoad.setHostPort(getAvailableBackend());
 
         for (int i = 0; i <= executionOptions.getMaxRetries(); i++) {
             try {
-                dorisStreamLoad.load(entity);
+                dorisStreamLoad.load(entity, reason);
                 break;
             } catch (StreamLoadException e) {
                 LOG.error("doris sink error, retry times = {}", i, e);
