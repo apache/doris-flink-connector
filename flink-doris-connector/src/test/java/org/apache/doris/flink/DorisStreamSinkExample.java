@@ -48,7 +48,7 @@ public class DorisStreamSinkExample {
 
         Properties pro = new Properties();
         pro.setProperty("format", "json");
-        pro.setProperty("strip_outer_array", "true");
+        pro.setProperty("read_json_by_line", "true");
         env.fromElements("{\"longitude\": \"116.405419\", \"city\": \"北京\", \"latitude\": \"39.916927\"}")
                 .addSink(
                         DorisSink.sink(
@@ -77,7 +77,7 @@ public class DorisStreamSinkExample {
 
         Properties pro = new Properties();
         pro.setProperty("format", "json");
-        pro.setProperty("strip_outer_array", "true");
+        pro.setProperty("read_json_by_line", "true");
         env.fromElements("{\"longitude\": \"116.405419\", \"city\": \"北京\", \"latitude\": \"39.916927\"}")
                 .addSink(
                         DorisSink.sink(

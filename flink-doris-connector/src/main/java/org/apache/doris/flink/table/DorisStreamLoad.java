@@ -24,6 +24,7 @@ import org.apache.doris.flink.cfg.ConfigurationOptions;
 import org.apache.doris.flink.cfg.DorisReadOptions;
 import org.apache.doris.flink.exception.StreamLoadException;
 import org.apache.doris.flink.rest.models.RespContent;
+import org.apache.http.HttpEntity;
 import org.apache.http.HttpHeaders;
 import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.CloseableHttpResponse;
@@ -51,6 +52,10 @@ import java.util.UUID;
  * DorisStreamLoad
  **/
 public class DorisStreamLoad implements Serializable {
+
+    enum FlushReason {
+        BATCH_SIZE, BATCH_BYTES, INTERVAL, CHECKPOINT, CLOSE, DIRECT
+    }
 
     private static final long serialVersionUID = 1L;
     private static final Logger LOG = LoggerFactory.getLogger(DorisStreamLoad.class);
@@ -108,7 +113,11 @@ public class DorisStreamLoad implements Serializable {
     }
 
     public void load(String value) throws StreamLoadException {
-        LoadResponse loadResponse = loadBatch(value);
+        load(new StringEntity(value, StandardCharsets.UTF_8), FlushReason.DIRECT);
+    }
+
+    void load(HttpEntity entity, FlushReason reason) throws StreamLoadException {
+        LoadResponse loadResponse = loadBatch(entity, reason);
         LOG.info("stream load response:{}", loadResponse);
         if (loadResponse.status != 200) {
             throw new StreamLoadException("stream load error: " + loadResponse.respContent);
@@ -125,14 +134,15 @@ public class DorisStreamLoad implements Serializable {
         }
     }
 
-    private LoadResponse loadBatch(String value) {
+    private LoadResponse loadBatch(HttpEntity entity, FlushReason reason) {
         String label = streamLoadProp.getProperty("label");
         if (StringUtils.isBlank(label)) {
             label = String.format("%s_%s", labelPrefix,
                     UUID.randomUUID().toString().replaceAll("-", ""));
         }
 
-        LOG.info("stream load started for {} on host {}", label, hostPort);
+        LOG.info("stream load started for {} on host {}, table={}.{}, trigger={}",
+                label, hostPort, db, tbl, reason);
         try {
             HttpPut put = new HttpPut(loadUrlStr);
             put.setHeader(HttpHeaders.EXPECT, "100-continue");
@@ -141,7 +151,6 @@ public class DorisStreamLoad implements Serializable {
             for (Map.Entry<Object, Object> entry : streamLoadProp.entrySet()) {
                 put.setHeader(String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));
             }
-            StringEntity entity = new StringEntity(value, "UTF-8");
             put.setEntity(entity);
 
             try (CloseableHttpClient httpClient = httpClientBuilder.build()){

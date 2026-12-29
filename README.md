@@ -26,6 +26,9 @@ under the License.
 
 More information about compilation and usage, please visit [Flink Doris Connector](http://doris.apache.org/extending-doris/flink-doris-connector.html)
 
+With `format=json`, the sink sets `read_json_by_line=true` and ignores `strip_outer_array`.
+For a DataStream of strings, send one single-line JSON object per record.
+
 ## License
 
 [Apache License, Version 2.0](http://www.apache.org/licenses/LICENSE-2.0)

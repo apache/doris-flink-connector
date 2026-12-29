@@ -50,7 +50,7 @@ public class DorisSinkExample {
                         "  'username' = 'root',\n" +
                         "  'password' = '',\n" +
                         "  'sink.properties.format' = 'json',\n" +
-                        "  'sink.properties.strip_outer_array' = 'true'\n" +
+                        "  'sink.properties.read_json_by_line' = 'true'\n" +
                         ")");
 
         tEnv.executeSql("INSERT INTO doris_test_sink select name,age from doris_test");
