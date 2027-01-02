@@ -91,7 +91,7 @@ public class DorisConnectionOptions implements Serializable {
     }
 
     public String getPassword() {
-        return password;
+        return password == null ? "" : password;
     }
 
     public String getBenodes() {
