@@ -109,4 +109,27 @@ public class DorisOptionsTest {
         options1.setTlsOptions(DorisTlsOptions.disabled());
         Assert.assertNotEquals(exceptedOption, options1.build());
     }
+
+    @Test
+    public void testMissingPasswordFallsBackToEmpty() {
+        DorisConnectionOptions connectionOptions =
+                new DorisConnectionOptions("127.0.0.1:8030", "root", null);
+        Assert.assertEquals("", connectionOptions.getPassword());
+
+        DorisOptions options =
+                DorisOptions.builder()
+                        .setFenodes("127.0.0.1:8030")
+                        .setUsername("root")
+                        .setTableIdentifier("db.table")
+                        .build();
+        Assert.assertEquals("", options.getPassword());
+
+        DorisOptions optionsWithPassword =
+                DorisOptions.builder()
+                        .setFenodes("127.0.0.1:8030")
+                        .setUsername("root")
+                        .setPassword("secret")
+                        .build();
+        Assert.assertEquals("secret", optionsWithPassword.getPassword());
+    }
 }
